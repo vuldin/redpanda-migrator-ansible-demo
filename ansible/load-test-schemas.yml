@@ -1,0 +1,250 @@
+---
+# Load Test Schemas
+# Generates and registers 10,000+ test schemas in the source cluster
+
+- name: Load Test Schemas into Source Cluster
+  hosts: source[0]
+  become: true
+  vars:
+    # SASL Configuration
+    sasl_mechanism: SCRAM-SHA-256
+    sasl_superuser_username: admin
+    sasl_superuser_password: "{{ lookup('env', 'SOURCE_ADMIN_PASSWORD') }}"
+
+    # TLS paths
+    truststore_file: /etc/redpanda/certs/ca.crt
+
+    # Schema generation settings
+    schema_count: "{{ lookup('env', 'SCHEMA_COUNT') | default('10000', true) | int }}"
+    schema_batch_size: 100
+    base_namespace: "com.example.migration.test"
+
+  tasks:
+    - name: Install pip3
+      ansible.builtin.apt:
+        name: python3-pip
+        state: present
+        update_cache: true
+
+    - name: Install required Python packages
+      ansible.builtin.pip:
+        name:
+          - requests
+          - urllib3
+        state: present
+
+    - name: Copy schema generator script
+      ansible.builtin.copy:
+        dest: /tmp/generate_schemas.py
+        mode: '0755'
+        content: |
+          #!/usr/bin/env python3
+          """Generate and register test Avro schemas in Redpanda Schema Registry."""
+
+          import argparse
+          import json
+          import random
+          import requests
+          import sys
+          import urllib3
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          # Disable SSL warnings for self-signed certs
+          urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+          # Field type templates for generating realistic schemas
+          FIELD_TYPES = [
+              {"type": "string"},
+              {"type": "int"},
+              {"type": "long"},
+              {"type": "float"},
+              {"type": "double"},
+              {"type": "boolean"},
+              {"type": ["null", "string"], "default": None},
+              {"type": ["null", "int"], "default": None},
+              {"type": ["null", "long"], "default": None},
+              {"type": {"type": "array", "items": "string"}},
+              {"type": {"type": "map", "values": "string"}},
+          ]
+
+          FIELD_NAME_PREFIXES = [
+              "user", "customer", "order", "product", "transaction",
+              "event", "message", "record", "data", "item",
+              "account", "payment", "shipping", "inventory", "price"
+          ]
+
+          FIELD_NAME_SUFFIXES = [
+              "id", "name", "email", "address", "phone",
+              "timestamp", "date", "amount", "quantity", "status",
+              "type", "code", "description", "value", "count"
+          ]
+
+
+          def generate_field_name():
+              """Generate a realistic field name."""
+              return f"{random.choice(FIELD_NAME_PREFIXES)}_{random.choice(FIELD_NAME_SUFFIXES)}"
+
+
+          def generate_schema(namespace: str, name: str, num_fields: int = None) -> dict:
+              """Generate a random Avro schema."""
+              if num_fields is None:
+                  num_fields = random.randint(3, 15)
+
+              fields = []
+              used_names = set()
+
+              for _ in range(num_fields):
+                  # Generate unique field name
+                  field_name = generate_field_name()
+                  counter = 1
+                  while field_name in used_names:
+                      field_name = f"{generate_field_name()}_{counter}"
+                      counter += 1
+                  used_names.add(field_name)
+
+                  field_type = random.choice(FIELD_TYPES)
+                  field = {"name": field_name}
+                  field.update(field_type)
+                  fields.append(field)
+
+              return {
+                  "type": "record",
+                  "namespace": namespace,
+                  "name": name,
+                  "fields": fields
+              }
+
+
+          def register_schema(session: requests.Session, sr_url: str, subject: str,
+                              schema: dict, verify_ssl: bool = False) -> tuple:
+              """Register a schema and return (subject, schema_id, success)."""
+              url = f"{sr_url}/subjects/{subject}/versions"
+              payload = {"schema": json.dumps(schema)}
+
+              try:
+                  response = session.post(url, json=payload, verify=verify_ssl)
+                  if response.status_code == 200:
+                      schema_id = response.json().get("id")
+                      return (subject, schema_id, True, None)
+                  else:
+                      return (subject, None, False, response.text)
+              except Exception as e:
+                  return (subject, None, False, str(e))
+
+
+          def main():
+              parser = argparse.ArgumentParser(description="Generate test schemas")
+              parser.add_argument("--sr-url", required=True, help="Schema Registry URL")
+              parser.add_argument("--username", required=True, help="SASL username")
+              parser.add_argument("--password", required=True, help="SASL password")
+              parser.add_argument("--ca-cert", help="CA certificate path")
+              parser.add_argument("--count", type=int, default=10000, help="Number of schemas")
+              parser.add_argument("--namespace", default="com.example.migration.test")
+              parser.add_argument("--workers", type=int, default=10, help="Parallel workers")
+              parser.add_argument("--verify-ssl", action="store_true", help="Verify SSL")
+              args = parser.parse_args()
+
+              # Create session with auth
+              session = requests.Session()
+              session.auth = (args.username, args.password)
+              if args.ca_cert:
+                  session.verify = args.ca_cert
+
+              print(f"Generating and registering {args.count} schemas...")
+              print(f"Schema Registry: {args.sr_url}")
+              print(f"Namespace: {args.namespace}")
+
+              # Generate schemas
+              schemas_to_register = []
+              for i in range(args.count):
+                  topic_name = f"test-topic-{i:06d}"
+                  schema_name = f"TestRecord{i:06d}"
+
+                  # Generate key and value schemas
+                  key_schema = generate_schema(args.namespace, f"{schema_name}Key", num_fields=2)
+                  value_schema = generate_schema(args.namespace, f"{schema_name}Value")
+
+                  schemas_to_register.append((f"{topic_name}-key", key_schema))
+                  schemas_to_register.append((f"{topic_name}-value", value_schema))
+
+              total = len(schemas_to_register)
+              success_count = 0
+              error_count = 0
+
+              # Register schemas in parallel
+              with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                  futures = {
+                      executor.submit(
+                          register_schema, session, args.sr_url, subject, schema, args.verify_ssl
+                      ): subject
+                      for subject, schema in schemas_to_register
+                  }
+
+                  for i, future in enumerate(as_completed(futures), 1):
+                      subject, schema_id, success, error = future.result()
+                      if success:
+                          success_count += 1
+                      else:
+                          error_count += 1
+                          if error_count <= 5:
+                              print(f"  Error registering {subject}: {error}")
+
+                      if i % 1000 == 0 or i == total:
+                          print(f"  Progress: {i}/{total} ({success_count} success, {error_count} errors)")
+
+              print(f"\nCompleted: {success_count} schemas registered, {error_count} errors")
+              return 0 if error_count == 0 else 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+    - name: Generate and register test schemas
+      ansible.builtin.command:
+        cmd: >
+          python3 /tmp/generate_schemas.py
+          --sr-url https://{{ hostvars[inventory_hostname].private_ip }}:8081
+          --username {{ sasl_superuser_username }}
+          --password {{ sasl_superuser_password }}
+          --count {{ schema_count }}
+          --namespace {{ base_namespace }}
+          --workers 20
+      register: schema_result
+      changed_when: true
+
+    - name: Display schema generation results
+      ansible.builtin.debug:
+        var: schema_result.stdout_lines
+
+    - name: Verify schema count
+      ansible.builtin.command:
+        cmd: >
+          curl -s -k -u {{ sasl_superuser_username }}:{{ sasl_superuser_password }}
+          https://{{ hostvars[inventory_hostname].private_ip }}:8081/subjects
+      register: subjects_response
+      changed_when: false
+
+    - name: Display schema count
+      ansible.builtin.debug:
+        msg: "Total subjects registered: {{ (subjects_response.stdout | from_json) | length }}"
+
+    - name: Create corresponding topics for a subset of schemas
+      ansible.builtin.command:
+        cmd: >
+          rpk topic create test-topic-{{ '%06d' | format(item) }}
+          -X brokers={{ hostvars[inventory_hostname].private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ sasl_superuser_username }}
+          -X pass={{ sasl_superuser_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+          --partitions 3
+          --replicas 3
+      loop: "{{ range(0, 10) | list }}"
+      register: topic_result
+      changed_when: "'Created topic' in topic_result.stdout or 'TOPIC_ALREADY_EXISTS' not in (topic_result.stderr | default(''))"
+      failed_when: false
+
+    - name: Display topic creation summary
+      ansible.builtin.debug:
+        msg: "Created {{ topic_result.results | selectattr('changed', 'true') | list | length }} topics"

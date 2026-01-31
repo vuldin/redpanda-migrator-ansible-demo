@@ -1,0 +1,57 @@
+# Redpanda Migrator Demo Inventory
+# Copy this file to hosts.ini and update with your actual IPs
+#
+# Key variables per host:
+#   ansible_host  - IP to SSH into (can be public or private depending on network)
+#   private_ip    - Internal IP for inter-broker communication (RPC)
+#   advertised_ip - IP that Kafka clients use to connect (typically public IP)
+#   id            - Broker ID (0, 1, 2)
+
+[source]
+# Source cluster - simulates existing Kafka/Redpanda
+source-0 ansible_host=10.0.1.10 private_ip=10.0.1.10 advertised_ip=34.123.45.10 id=0
+source-1 ansible_host=10.0.1.11 private_ip=10.0.1.11 advertised_ip=34.123.45.11 id=1
+source-2 ansible_host=10.0.1.12 private_ip=10.0.1.12 advertised_ip=34.123.45.12 id=2
+
+[target]
+# Target cluster - new Redpanda deployment
+target-0 ansible_host=10.0.2.10 private_ip=10.0.2.10 advertised_ip=34.123.46.10 id=0
+target-1 ansible_host=10.0.2.11 private_ip=10.0.2.11 advertised_ip=34.123.46.11 id=1
+target-2 ansible_host=10.0.2.12 private_ip=10.0.2.12 advertised_ip=34.123.46.12 id=2
+
+[source:vars]
+cluster_name=source-cluster
+
+[target:vars]
+cluster_name=target-cluster
+
+[all:vars]
+ansible_user=ubuntu
+ansible_ssh_private_key_file=~/.ssh/id_rsa
+ansible_python_interpreter=/usr/bin/python3
+
+# Redpanda version
+redpanda_version=latest
+
+# TLS settings
+enable_tls=true
+create_demo_certs=true
+
+# SASL/Authorization settings
+kafka_enable_authorization=true
+admin_api_require_auth=true
+schema_registry_enable_authorization=true
+schema_registry_authn_method=http_basic
+sasl_mechanism=SCRAM-SHA-256
+
+# Rack awareness (set to true if brokers span availability zones)
+rack_awareness=false
+
+# Kafka listener port
+redpanda_kafka_port=9092
+
+# Admin API port
+redpanda_admin_port=9644
+
+# Schema Registry port
+schema_registry_port=8081

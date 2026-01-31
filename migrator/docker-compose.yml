@@ -1,0 +1,52 @@
+services:
+  migrator:
+    image: docker.redpanda.com/redpandadata/connect:4.75.1
+    container_name: redpanda-migrator
+    restart: unless-stopped
+    ports:
+      - "4195:4195"  # HTTP API / health checks
+    volumes:
+      - ./config/migrator-config.yaml:/etc/connect/migrator-config.yaml:ro
+      - ./certs:/etc/certs:ro
+    environment:
+      # Source cluster configuration
+      - SOURCE_BROKER_0=${SOURCE_BROKER_0:-source-0}
+      - SOURCE_BROKER_1=${SOURCE_BROKER_1:-source-1}
+      - SOURCE_BROKER_2=${SOURCE_BROKER_2:-source-2}
+      - SOURCE_SR_HOST=${SOURCE_SR_HOST:-source-0}
+
+      # Target cluster configuration
+      - TARGET_BROKER_0=${TARGET_BROKER_0:-target-0}
+      - TARGET_BROKER_1=${TARGET_BROKER_1:-target-1}
+      - TARGET_BROKER_2=${TARGET_BROKER_2:-target-2}
+      - TARGET_SR_HOST=${TARGET_SR_HOST:-target-0}
+
+      # Credentials
+      - MIGRATOR_USERNAME=${MIGRATOR_USERNAME:-migrator}
+      - MIGRATOR_PASSWORD=${MIGRATOR_PASSWORD:?MIGRATOR_PASSWORD is required}
+
+      # Logging
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    command:
+      - "-c"
+      - "/etc/connect/migrator-config.yaml"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4195/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - migrator-network
+    extra_hosts:
+      # Map hostnames to IPs - update these with your actual IPs
+      - "source-0:${SOURCE_0_IP:-10.0.1.10}"
+      - "source-1:${SOURCE_1_IP:-10.0.1.11}"
+      - "source-2:${SOURCE_2_IP:-10.0.1.12}"
+      - "target-0:${TARGET_0_IP:-10.0.2.10}"
+      - "target-1:${TARGET_1_IP:-10.0.2.11}"
+      - "target-2:${TARGET_2_IP:-10.0.2.12}"
+
+networks:
+  migrator-network:
+    driver: bridge

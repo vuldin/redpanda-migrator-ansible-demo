@@ -1,0 +1,120 @@
+---
+# Provision Target Redpanda Cluster
+# Deploys a 3-node cluster with TLS and SASL authentication
+# Based on deployment-automation/ansible/provision-cluster-tls-sasl.yml
+
+- name: Provision Target Redpanda Cluster
+  hosts: redpanda
+  vars:
+    # Cluster identification
+    redpanda_cluster_id: target-cluster
+
+    # TLS configuration (uses standard tls/ca path expected by demo_certs role)
+    root_ca_dir: "{{ playbook_dir }}/tls/ca"
+    enable_tls: true
+    advertise_public_ips: true
+    create_demo_certs: true
+    handle_cert_install: true
+    ca_cert_file: "{{ playbook_dir }}/tls/ca/ca.crt"
+    node_cert_file: "{{ playbook_dir }}/tls/certs/{{ ansible_hostname }}/node.crt"
+
+    # Redpanda version (use full version with debian release suffix)
+    redpanda_version: 25.3.5-1
+
+    # Disable no_log for debugging
+    redpanda_broker_no_log: false
+
+    # SASL configuration
+    kafka_enable_authorization: true
+    admin_api_require_auth: true
+    schema_registry_enable_authorization: true
+    schema_registry_authn_method: http_basic
+    pandaproxy_authn_method: http_basic
+
+    # Superuser credentials
+    sasl_superuser_username: admin
+    sasl_superuser_password: "{{ lookup('env', 'TARGET_ADMIN_PASSWORD') | default('admin-password-change-me', true) }}"
+
+    # Kafka listeners with SASL
+    redpanda_kafka_listeners:
+      - address: "{{ hostvars[inventory_hostname].private_ip }}"
+        port: 9092
+        name: "external"
+        authentication_method: "sasl"
+
+    # Advertised listener (use public IP for external clients)
+    redpanda_advertised_kafka_listeners:
+      - address: "{{ hostvars[inventory_hostname].advertised_ip }}"
+        port: 9092
+        name: "external"
+
+  pre_tasks:
+    - name: Validate required environment variables
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'TARGET_ADMIN_PASSWORD') | length > 0 or sasl_superuser_password != 'admin-password-change-me'
+        fail_msg: "TARGET_ADMIN_PASSWORD environment variable must be set"
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+  tasks:
+    - name: Install and configure CA certs for running TLS
+      ansible.builtin.include_role:
+        name: redpanda.cluster.demo_certs
+
+    - name: Install system prereqs
+      ansible.builtin.include_role:
+        name: redpanda.cluster.system_setup
+
+    - name: Handle sysctl changes
+      ansible.builtin.include_role:
+        name: redpanda.cluster.sysctl_setup
+
+    - name: Install and start redpanda
+      ansible.builtin.include_role:
+        name: redpanda.cluster.redpanda_broker
+
+  post_tasks:
+    - name: Wait for Redpanda to be ready
+      ansible.builtin.wait_for:
+        port: 9092
+        host: "{{ hostvars[inventory_hostname].private_ip }}"
+        delay: 10
+        timeout: 120
+
+    - name: Create certs directory for migrator
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/certs"
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Copy CA certificate for migrator
+      ansible.builtin.copy:
+        src: "{{ root_ca_dir }}/ca.crt"
+        dest: "{{ playbook_dir }}/certs/target-ca.crt"
+        mode: '0644'
+      delegate_to: localhost
+      run_once: true
+      become: false
+
+    - name: Verify cluster health
+      ansible.builtin.command:
+        cmd: >
+          rpk cluster health
+          -X admin.hosts={{ hostvars[inventory_hostname].private_ip }}:9644
+          -X admin.tls.enabled=true
+          -X admin.tls.insecure_skip_verify=true
+          -X user={{ sasl_superuser_username }}
+          -X pass={{ sasl_superuser_password }}
+      register: cluster_health
+      changed_when: false
+      run_once: true
+
+    - name: Display cluster health
+      ansible.builtin.debug:
+        var: cluster_health.stdout_lines
+      run_once: true

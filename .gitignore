@@ -1,0 +1,53 @@
+# Terraform
+terraform/.terraform/
+terraform/**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform.lock.hcl
+
+# Ansible
+ansible/collections/
+ansible/roles/
+ansible/certs/
+ansible/tls/
+ansible/inventory/hosts.ini
+ansible/inventory/source.ini
+ansible/inventory/target.ini
+
+# Migrator
+migrator/certs/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets - NEVER commit these
+*.pem
+*.key
+*.crt
+!*.key.example
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/

@@ -1,0 +1,105 @@
+# Redpanda Migrator Configuration
+# Demonstrates data, schema, offset, and compacted topic migration
+# Uses standalone redpanda_migrator for continuous schema syncing
+# With TLS and SASL authentication
+
+input:
+  redpanda_migrator:
+    # Source cluster
+    seed_brokers:
+      - ${SOURCE_BROKER_0}:9092
+      - ${SOURCE_BROKER_1}:9092
+      - ${SOURCE_BROKER_2}:9092
+
+    # TLS configuration
+    tls:
+      enabled: true
+      skip_cert_verify: true
+
+    # SASL authentication
+    sasl:
+      - mechanism: SCRAM-SHA-256
+        username: ${MIGRATOR_USERNAME}
+        password: ${MIGRATOR_PASSWORD}
+
+    # Topics to migrate (regex pattern)
+    # Exclude internal topics starting with underscore (_schemas, __consumer_offsets, etc.)
+    topics:
+      - '^[^_].*'
+    regexp_topics: true
+
+    # Consumer group for migration process
+    consumer_group: redpanda-migrator
+
+    # Start from beginning to migrate all historical data
+    start_from_oldest: true
+
+    # Schema Registry migration (source)
+    schema_registry:
+      url: https://${SOURCE_SR_HOST}:8081
+      tls:
+        enabled: true
+        skip_cert_verify: true
+      basic_auth:
+        enabled: true
+        username: ${MIGRATOR_USERNAME}
+        password: ${MIGRATOR_PASSWORD}
+
+output:
+  redpanda_migrator:
+    # Target Redpanda cluster
+    seed_brokers:
+      - ${TARGET_BROKER_0}:9092
+      - ${TARGET_BROKER_1}:9092
+      - ${TARGET_BROKER_2}:9092
+
+    # TLS configuration
+    tls:
+      enabled: true
+      skip_cert_verify: true
+
+    # SASL authentication
+    sasl:
+      - mechanism: SCRAM-SHA-256
+        username: ${MIGRATOR_USERNAME}
+        password: ${MIGRATOR_PASSWORD}
+
+    # Max in-flight messages (1 for strict ordering)
+    max_in_flight: 1
+
+    # Replication factor for topics created in target cluster
+    topic_replication_factor: 3
+
+    # Target Schema Registry with continuous syncing
+    schema_registry:
+      url: https://${TARGET_SR_HOST}:8081
+      interval: 10s  # Continuously sync schemas every 10 seconds
+      tls:
+        enabled: true
+        skip_cert_verify: true
+      basic_auth:
+        enabled: true
+        username: ${MIGRATOR_USERNAME}
+        password: ${MIGRATOR_PASSWORD}
+
+# HTTP server for metrics and health checks
+http:
+  enabled: true
+  address: 0.0.0.0:4195
+  root_path: /
+  debug_endpoints: false
+
+# Prometheus metrics
+metrics:
+  prometheus: {}
+  mapping: |
+    # Label the lag metric to identify source cluster
+    meta label = if this == "redpanda_lag" { "source" }
+
+# Logging
+logger:
+  level: ${LOG_LEVEL:-INFO}
+  format: json
+  add_timestamp: true
+  static_fields:
+    '@service': redpanda-migrator

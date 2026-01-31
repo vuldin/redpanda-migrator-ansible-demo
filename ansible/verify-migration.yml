@@ -1,0 +1,168 @@
+---
+# Verify Migration
+# Compares source and target clusters to verify successful migration
+
+- name: Collect Source Cluster Stats
+  hosts: source[0]
+  become: true
+  vars:
+    sasl_superuser_username: admin
+    sasl_superuser_password: "{{ lookup('env', 'SOURCE_ADMIN_PASSWORD') }}"
+    sasl_mechanism: SCRAM-SHA-256
+    truststore_file: /etc/redpanda/certs/ca.crt
+  tasks:
+    - name: Get source schema subjects
+      ansible.builtin.uri:
+        url: "https://{{ inventory_hostname }}:8081/subjects"
+        method: GET
+        user: "{{ sasl_superuser_username }}"
+        password: "{{ sasl_superuser_password }}"
+        validate_certs: false
+        return_content: true
+      register: source_subjects
+
+    - name: Get source topic list
+      ansible.builtin.command:
+        cmd: >
+          rpk topic list --format json
+          --brokers {{ inventory_hostname }}:9092
+          --tls-enabled --tls-truststore {{ truststore_file }}
+          --user {{ sasl_superuser_username }}
+          --password {{ sasl_superuser_password }}
+          --sasl-mechanism {{ sasl_mechanism }}
+      register: source_topics_raw
+      changed_when: false
+
+    - name: Parse source topics
+      ansible.builtin.set_fact:
+        source_topics: "{{ source_topics_raw.stdout | from_json }}"
+
+    - name: Set source stats
+      ansible.builtin.set_fact:
+        source_schema_count: "{{ source_subjects.json | length }}"
+        source_topic_count: "{{ source_topics | length }}"
+        source_subjects_list: "{{ source_subjects.json | sort }}"
+
+    - name: Display source stats
+      ansible.builtin.debug:
+        msg:
+          - "Source cluster statistics:"
+          - "  Schema subjects: {{ source_schema_count }}"
+          - "  Topics: {{ source_topic_count }}"
+
+
+- name: Collect Target Cluster Stats
+  hosts: target[0]
+  become: true
+  vars:
+    sasl_superuser_username: admin
+    sasl_superuser_password: "{{ lookup('env', 'TARGET_ADMIN_PASSWORD') }}"
+    sasl_mechanism: SCRAM-SHA-256
+    truststore_file: /etc/redpanda/certs/ca.crt
+  tasks:
+    - name: Get target schema subjects
+      ansible.builtin.uri:
+        url: "https://{{ inventory_hostname }}:8081/subjects"
+        method: GET
+        user: "{{ sasl_superuser_username }}"
+        password: "{{ sasl_superuser_password }}"
+        validate_certs: false
+        return_content: true
+      register: target_subjects
+
+    - name: Get target topic list
+      ansible.builtin.command:
+        cmd: >
+          rpk topic list --format json
+          --brokers {{ inventory_hostname }}:9092
+          --tls-enabled --tls-truststore {{ truststore_file }}
+          --user {{ sasl_superuser_username }}
+          --password {{ sasl_superuser_password }}
+          --sasl-mechanism {{ sasl_mechanism }}
+      register: target_topics_raw
+      changed_when: false
+
+    - name: Parse target topics
+      ansible.builtin.set_fact:
+        target_topics: "{{ target_topics_raw.stdout | from_json }}"
+
+    - name: Set target stats
+      ansible.builtin.set_fact:
+        target_schema_count: "{{ target_subjects.json | length }}"
+        target_topic_count: "{{ target_topics | length }}"
+        target_subjects_list: "{{ target_subjects.json | sort }}"
+
+    - name: Display target stats
+      ansible.builtin.debug:
+        msg:
+          - "Target cluster statistics:"
+          - "  Schema subjects: {{ target_schema_count }}"
+          - "  Topics: {{ target_topic_count }}"
+
+
+- name: Compare and Verify Migration
+  hosts: localhost
+  gather_facts: false
+  vars:
+    source_schema_count: "{{ hostvars[groups['source'][0]]['source_schema_count'] }}"
+    target_schema_count: "{{ hostvars[groups['target'][0]]['target_schema_count'] }}"
+    source_topic_count: "{{ hostvars[groups['source'][0]]['source_topic_count'] }}"
+    target_topic_count: "{{ hostvars[groups['target'][0]]['target_topic_count'] }}"
+    source_subjects_list: "{{ hostvars[groups['source'][0]]['source_subjects_list'] }}"
+    target_subjects_list: "{{ hostvars[groups['target'][0]]['target_subjects_list'] }}"
+  tasks:
+    - name: Display migration comparison
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "         MIGRATION VERIFICATION          "
+          - "=========================================="
+          - ""
+          - "Schema Subjects:"
+          - "  Source: {{ source_schema_count }}"
+          - "  Target: {{ target_schema_count }}"
+          - "  Match:  {{ 'YES' if source_schema_count == target_schema_count else 'NO' }}"
+          - ""
+          - "Topics:"
+          - "  Source: {{ source_topic_count }}"
+          - "  Target: {{ target_topic_count }}"
+          - "  Match:  {{ 'YES' if source_topic_count == target_topic_count else 'NO' }}"
+          - ""
+          - "=========================================="
+
+    - name: Calculate missing schemas
+      ansible.builtin.set_fact:
+        missing_schemas: "{{ source_subjects_list | difference(target_subjects_list) }}"
+
+    - name: Display missing schemas (if any)
+      ansible.builtin.debug:
+        msg:
+          - "Missing schemas on target (first 20):"
+          - "{{ missing_schemas[:20] }}"
+      when: missing_schemas | length > 0
+
+    - name: Verify schema counts match
+      ansible.builtin.assert:
+        that:
+          - source_schema_count == target_schema_count
+        fail_msg: "Schema count mismatch! Source: {{ source_schema_count }}, Target: {{ target_schema_count }}"
+        success_msg: "Schema counts match: {{ source_schema_count }}"
+
+    - name: Verify topic counts match
+      ansible.builtin.assert:
+        that:
+          - source_topic_count == target_topic_count
+        fail_msg: "Topic count mismatch! Source: {{ source_topic_count }}, Target: {{ target_topic_count }}"
+        success_msg: "Topic counts match: {{ source_topic_count }}"
+
+    - name: Migration verification complete
+      ansible.builtin.debug:
+        msg:
+          - ""
+          - "Migration verification PASSED!"
+          - "All schemas and topics successfully migrated."
+          - ""
+          - "Next steps:"
+          - "  1. Verify data integrity with sample messages"
+          - "  2. Disable IMPORT mode: make disable-import-mode"
+          - "  3. Update client configurations to target cluster"

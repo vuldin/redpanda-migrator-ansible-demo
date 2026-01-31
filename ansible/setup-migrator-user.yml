@@ -1,0 +1,337 @@
+---
+# Setup Migrator User and ACLs
+# Creates the migrator service account on both clusters with proper permissions
+# This is the CRITICAL piece for schema registry migration with SASL
+#
+# Uses direct rpk commands instead of user_management role to support
+# separate source/target cluster groups
+
+- name: Setup Migrator User on Source Cluster (Read Access)
+  hosts: source[0]
+  become: true
+  vars:
+    sasl_mechanism: SCRAM-SHA-256
+    admin_user: admin
+    admin_password: "{{ lookup('env', 'SOURCE_ADMIN_PASSWORD') }}"
+    migrator_user: migrator
+    migrator_password: "{{ lookup('env', 'MIGRATOR_PASSWORD') }}"
+    private_ip: "{{ hostvars[inventory_hostname].private_ip }}"
+
+  tasks:
+    - name: Validate required environment variables
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'SOURCE_ADMIN_PASSWORD') | length > 0
+          - lookup('env', 'MIGRATOR_PASSWORD') | length > 0
+        fail_msg: "SOURCE_ADMIN_PASSWORD and MIGRATOR_PASSWORD must be set"
+
+    - name: Create migrator SASL user on source
+      ansible.builtin.command:
+        cmd: >
+          rpk acl user create {{ migrator_user }}
+          -p {{ migrator_password }}
+          --mechanism {{ sasl_mechanism }}
+          -X admin.hosts={{ private_ip }}:9644
+          -X admin.tls.enabled=true
+          -X admin.tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+      register: create_user
+      changed_when: "'Created user' in create_user.stdout"
+      failed_when: create_user.rc != 0 and 'already exists' not in create_user.stderr
+
+    - name: Grant migrator READ access to all topics (source)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read,describe
+          --topic '*'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_topic
+      changed_when: true
+
+    - name: Grant migrator consumer group access (source) - exact match
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read
+          --group 'redpanda-migrator'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_group
+      changed_when: true
+
+    - name: Grant migrator cluster describe (source)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation describe
+          --cluster
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_cluster
+      changed_when: true
+
+    - name: Grant migrator access to _schemas topic (source)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read,describe
+          --topic '_schemas'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_schemas
+      changed_when: true
+
+    - name: Grant migrator Schema Registry subject ACLs (source - READ)
+      ansible.builtin.command:
+        cmd: >
+          rpk security acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read,describe
+          --registry-subject '*'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+          -X registry.hosts={{ private_ip }}:8081
+          -X registry.tls.enabled=true
+          -X registry.tls.insecure_skip_verify=true
+      register: sr_subject_acl
+      changed_when: true
+
+    - name: Grant migrator Schema Registry global ACLs (source - describe_configs for /mode)
+      ansible.builtin.command:
+        cmd: >
+          rpk security acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation describe_configs
+          --registry-global
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+          -X registry.hosts={{ private_ip }}:8081
+          -X registry.tls.enabled=true
+          -X registry.tls.insecure_skip_verify=true
+      register: sr_global_acl
+      changed_when: true
+
+    - name: Display source ACLs for migrator
+      ansible.builtin.command:
+        cmd: >
+          rpk acl list
+          --principal User:{{ migrator_user }}
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: source_acls
+      changed_when: false
+      failed_when: false
+
+    - name: Show source ACLs
+      ansible.builtin.debug:
+        msg: "{{ source_acls.stdout_lines }}"
+
+
+- name: Setup Migrator User on Target Cluster (Write Access)
+  hosts: target[0]
+  become: true
+  vars:
+    sasl_mechanism: SCRAM-SHA-256
+    admin_user: admin
+    admin_password: "{{ lookup('env', 'TARGET_ADMIN_PASSWORD') }}"
+    migrator_user: migrator
+    migrator_password: "{{ lookup('env', 'MIGRATOR_PASSWORD') }}"
+    private_ip: "{{ hostvars[inventory_hostname].private_ip }}"
+
+  tasks:
+    - name: Validate required environment variables
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'TARGET_ADMIN_PASSWORD') | length > 0
+          - lookup('env', 'MIGRATOR_PASSWORD') | length > 0
+        fail_msg: "TARGET_ADMIN_PASSWORD and MIGRATOR_PASSWORD must be set"
+
+    - name: Create migrator SASL user on target
+      ansible.builtin.command:
+        cmd: >
+          rpk acl user create {{ migrator_user }}
+          -p {{ migrator_password }}
+          --mechanism {{ sasl_mechanism }}
+          -X admin.hosts={{ private_ip }}:9644
+          -X admin.tls.enabled=true
+          -X admin.tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+      register: create_user
+      changed_when: "'Created user' in create_user.stdout"
+      failed_when: create_user.rc != 0 and 'already exists' not in create_user.stderr
+
+    - name: Grant migrator WRITE access to all topics (target)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation write,create,describe,alter,alter-configs,describe-configs
+          --topic '*'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_topic
+      changed_when: true
+
+    - name: Grant migrator cluster operations (target)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation create,describe,alter
+          --cluster
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_cluster
+      changed_when: true
+
+    - name: Grant migrator transactional ID permissions (target)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation write,describe
+          --transactional-id 'redpanda-migrator*'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_txn
+      changed_when: true
+
+    - name: Grant migrator access to _schemas topic (target)
+      ansible.builtin.command:
+        cmd: >
+          rpk acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read,write,describe,create
+          --topic '_schemas'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: acl_schemas
+      changed_when: true
+
+    - name: Grant migrator Schema Registry subject ACLs (target - WRITE for IMPORT mode)
+      ansible.builtin.command:
+        cmd: >
+          rpk security acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation read,write,describe
+          --registry-subject '*'
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+          -X registry.hosts={{ private_ip }}:8081
+          -X registry.tls.enabled=true
+          -X registry.tls.insecure_skip_verify=true
+      register: sr_subject_acl
+      changed_when: true
+
+    # CRITICAL: describe_configs needed to read /mode endpoint
+    # alter_configs needed to set IMPORT mode
+    # Without these, migrator fails with "fetch schema registry mode: Forbidden"
+    - name: Grant migrator Schema Registry global ACLs (target - for /mode endpoint)
+      ansible.builtin.command:
+        cmd: >
+          rpk security acl create
+          --allow-principal User:{{ migrator_user }}
+          --operation describe_configs,alter_configs
+          --registry-global
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+          -X registry.hosts={{ private_ip }}:8081
+          -X registry.tls.enabled=true
+          -X registry.tls.insecure_skip_verify=true
+      register: sr_global_acl
+      changed_when: true
+
+    - name: Display target ACLs for migrator
+      ansible.builtin.command:
+        cmd: >
+          rpk acl list
+          --principal User:{{ migrator_user }}
+          -X brokers={{ private_ip }}:9092
+          -X tls.enabled=true
+          -X tls.insecure_skip_verify=true
+          -X user={{ admin_user }}
+          -X pass={{ admin_password }}
+          -X sasl.mechanism={{ sasl_mechanism }}
+      register: target_acls
+      changed_when: false
+      failed_when: false
+
+    - name: Show target ACLs
+      ansible.builtin.debug:
+        msg: "{{ target_acls.stdout_lines }}"
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "  Migrator User Setup Complete"
+          - "=========================================="
+          - ""
+          - "User 'migrator' created on both clusters with:"
+          - "  Source: READ access (topics, consumer groups)"
+          - "  Target: WRITE access (topics, cluster ops)"
+          - ""
+          - "Note: Schema Registry ACLs are managed separately"
+          - "by the Schema Registry's internal authorization."
+          - "=========================================="
+      run_once: true
